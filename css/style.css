@@ -87,6 +87,10 @@ button[type=submit] { height: 46px; padding: 0 20px; border: 0; border-radius: 1
 .more { margin-top: 10px; padding: 8px 14px; border: 1px solid var(--field-line); border-radius: 10px; background: var(--field);
   color: var(--ink); font: inherit; font-weight: 700; font-size: 13px; cursor: pointer; }
 .more:hover { border-color: var(--accent); }
+.photo-acts { display: flex; flex-wrap: wrap; gap: 10px; margin-top: 10px; }
+.photo-acts .more { margin-top: 0; }
+.more:disabled { opacity: .75; cursor: progress; }
+.more.ready { border-color: var(--accent); background: var(--accent-soft); font-weight: 700; }
 .foot { text-align: center; color: var(--muted); }
 
 /* перегляд фото */

@@ -382,9 +382,17 @@ async function handleMessage(msg, env, ctx) {
     await env.DB.prepare('UPDATE cars SET vin = COALESCE(vin, ?1), lot = COALESCE(lot, ?2), order_id = COALESCE(order_id, ?3) WHERE code = ?4')
       .bind(vin || null, lot || null, orderId, code).run().catch(() => {}); // UNIQUE(vin) може збігтися з іншою карткою — тоді просто пропускаємо
   }
+  let groupMarker = null;
   if (!code && msg.media_group_id) {
     groupEvent = await env.DB.prepare('SELECT code, stage FROM events WHERE group_id = ?1 AND chat_id = ?2 AND code <> \'\' LIMIT 1').bind(msg.media_group_id, chatId).first();
     code = groupEvent?.code;
+  }
+  // Підписане фото альбому могло бути ДУБЛІКАТОМ (подію не створено) — етап альбому все одно запам'ятовуємо, щоб наступні фото цього альбому
+  // (нові) пішли в ТОЙ САМИЙ етап, а не в «поточний» етап авто.
+  if (msg.media_group_id && !text) {
+    const gm = await env.DB.prepare('SELECT v FROM kv WHERE k = ?1').bind(`grp:${chatId}:${msg.media_group_id}`).first();
+    if (gm) { try { groupMarker = JSON.parse(gm.v); } catch { /* пошкоджений маркер ігноруємо */ } }
+    if (groupMarker && !groupEvent) { groupEvent = { code: groupMarker.c, stage: groupMarker.s }; if (!code) code = groupMarker.c; }
   }
   // «Поточне авто» (reply або контекст чату) — лише для повідомлень БЕЗ власного ідентифікатора. Якщо в тексті є VIN / номер замовлення / лот,
   // а такої картки немає, це інше авто: не прив'язуємо його до чужої картки (так раніше маршрути потрапляли не тим авто).
@@ -442,14 +450,19 @@ async function handleMessage(msg, env, ctx) {
   // дата: з тексту («Розформування контейнера: 20.11.2026»), інакше — час повідомлення (для пересланих — оригіналу)
   const eventTs = textStage === 6 ? dt.unstuff : textStage === 5 ? dt.formation : null;   // розформування → його дата, завантаження → формування контейнера
   const ts = eventTs || (msg.forward_origin?.date || msg.date) * 1000;
-  let added = false;
+  let added = false, wasDup = false;
   if (stage) {
     // те саме фото в цьому ЕТАПІ цього авто вже є (переслали двічі) — не дублюємо. Те саме зображення в іншому етапі — окремий запис
     const dup = uid ? await env.DB.prepare('SELECT 1 AS x FROM events WHERE code = ?1 AND uid = ?2 AND stage = ?3').bind(code, uid, stage).first() : null;
+    wasDup = !!dup;
     if (!dup) {
       const r = await env.DB.prepare('INSERT OR IGNORE INTO events (code, stage, photo_id, thumb_id, uid, ts, chat_id, msg_id, group_id) VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9)')
         .bind(code, stage, photoId, thumbId, uid, ts, chatId, msg.message_id, msg.media_group_id || null).run();
       added = !!r.meta?.changes;
+    }
+    if (photoId && msg.media_group_id && textStage) {   // підписане фото альбому: запам'ятовуємо етап (і чи було воно дублікатом)
+      await env.DB.prepare('INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2')
+        .bind(`grp:${chatId}:${msg.media_group_id}`, JSON.stringify({ c: code, s: stage, t: Date.now(), d: wasDup ? 1 : 0, n: 0 })).run();
     }
     // Повідомлення з VIN/лотом «забирає» фото, що прийшли трохи раніше й чекали в буфері (пересилання йде паралельно)
     if ((vin || lot) && (photoId || captionLabel)) { // забирає підписаний альбом (або окреме повідомлення «VIN_Назва етапу», коли підпис пересилали відокремлено): фото належать його етапу, а не статусу з окремого тексту
@@ -461,7 +474,14 @@ async function handleMessage(msg, env, ctx) {
 
   // 3) сповіщення в чат: що саме додано. Фото-альбом без підпису мовчки дописується в етап (щоб не було десятків відповідей).
   const silentPhoto = photoId && msg.media_group_id && !text;
-  if (silentPhoto) return;
+  if (silentPhoto) {
+    // повторно надісланий альбом (підписане фото — дублікат), але в ньому з'явилось НОВЕ фото: одне сповіщення, що воно додане в той самий етап
+    if (added && groupMarker?.d && !groupMarker.n && !msg.__quiet) {
+      await env.DB.prepare('UPDATE kv SET v = ?2 WHERE k = ?1').bind(`grp:${chatId}:${msg.media_group_id}`, JSON.stringify({ ...groupMarker, n: 1 })).run();
+      await notify(env, msg, { code, created: false, stage, ts, photoId, note: '➕ У повторно надісланому альбомі є нові фото — додано в цей самий етап (дублікати пропущено)' });
+    }
+    return;
+  }
   const info = booking || container || route || dt.shipExit || dt.formation;
   if (!stage && !info && !created && !(vin || lot)) return;
   if (stage && !added && !created && !info) return; // дубль того, що вже збережено
@@ -470,9 +490,9 @@ async function handleMessage(msg, env, ctx) {
 
 const fmtDate = (ts) => new Date(ts).toLocaleDateString('uk-UA', { timeZone: 'Europe/Kyiv' });
 
-async function notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized, statusLabel, shipExit, formation }) {
+async function notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized, statusLabel, shipExit, formation, note }) {
   const car = await env.DB.prepare('SELECT title, vin, lot, booking FROM cars WHERE code = ?1').bind(code).first();
-  const lines = [created ? '🆕 Створено картку авто' : '✅ Додано в трекер', `🚗 ${car.title}`];
+  const lines = [created ? '🆕 Створено картку авто' : '✅ Додано в трекер', note, `🚗 ${car.title}`].filter(Boolean);
   if (car.vin) lines.push(`VIN: ${car.vin}`);
   if (stage) {
     lines.push(`📍 Етап ${stage}/${STAGES.length}: ${STAGES[stage - 1].title}`);

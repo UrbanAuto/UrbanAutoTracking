@@ -94,14 +94,81 @@
           ph.appendChild(b);
         });
         li.appendChild(ph);
+        const acts = el('div', 'photo-acts');
         if (s.photos.length > MAX_THUMBS) {
           const more = el('button', 'more', `Показати всі фото (${s.photos.length})`); more.type = 'button';
           more.addEventListener('click', () => { ph.querySelectorAll('.extra').forEach((n) => n.classList.remove('hidden')); more.remove(); });
-          li.appendChild(more);
+          acts.appendChild(more);
         }
+        if (s.photos.length > 1) {
+          const dl = el('button', 'more dl', `Завантажити всі фото (${s.photos.length})`); dl.type = 'button';
+          dl.addEventListener('click', () => downloadStage(dl, car, s));
+          acts.appendChild(dl);
+        }
+        if (acts.childNodes.length) li.appendChild(acts);
       }
       tl.appendChild(li);
     }
+  }
+
+  /* «Завантажити всі фото»: фото етапу зберігаються як звичайні зображення (JPEG), без архіву.
+   * Телефон: перший дотик завантажує фото, другий відкриває системне «Поділитися» → «Зберегти зображення» (всі фото одразу в галерею).
+   * Комп'ютер або браузер без «Поділитися файлами»: фото скачуються по одному як звичайні файли. */
+  const extOf = (type) => (/png/.test(type) ? 'png' : /webp/.test(type) ? 'webp' : 'jpg');
+  const safeName = (t) => String(t).replace(/[\\/:*?"<>|]+/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 60) || 'photo';
+  const canShareFiles = (files) => { try { return !!(navigator.canShare && navigator.share && navigator.canShare({ files })); } catch (e) { return false; } };
+  function saveEach(files) {                       // звичайні завантаження з невеликою паузою, щоб браузер не відсікав «зайві»
+    files.forEach((f, i) => setTimeout(() => {
+      const url = URL.createObjectURL(f), a = document.createElement('a');
+      a.href = url; a.download = f.name; document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+    }, i * 450));
+    return files.length * 450;
+  }
+  async function downloadStage(btn, car, s) {
+    if (btn.dataset.busy) return;
+    const label = btn.dataset.label || (btn.dataset.label = btn.textContent);
+    const reset = (ms) => setTimeout(() => { btn.textContent = label; btn.disabled = false; delete btn.dataset.busy; delete btn._files; }, ms);
+    // другий дотик на телефоні: файли вже завантажені — одразу «Поділитися» (потрібен безпосередній дотик користувача)
+    if (btn._files) {
+      const files = btn._files; btn.dataset.busy = '1';
+      try { await navigator.share({ files, title: `${car.title} — ${s.title}` }); btn.textContent = 'Готово ✓'; }
+      catch (e) {
+        if (e && e.name === 'AbortError') btn.textContent = label;                  // користувач закрив вікно — нічого не робимо
+        else { saveEach(files); btn.textContent = 'Скачуємо файли…'; }
+      }
+      return void reset(2500);
+    }
+    btn.dataset.busy = '1'; btn.disabled = true;
+    const total = s.photos.length, files = new Array(total);
+    let done = 0, failed = 0, next = 0;
+    const worker = async () => {
+      while (next < total) {
+        const i = next++;
+        try {
+          const r = await fetch(photoUrl(car.code, s.photos[i]));
+          if (!r.ok) throw new Error('http ' + r.status);
+          const type = (r.headers.get('content-type') || 'image/jpeg').split(';')[0];
+          files[i] = new File([await r.arrayBuffer()], `${safeName(car.title)} ${s.id}-${String(i + 1).padStart(2, '0')}.${extOf(type)}`, { type });
+        } catch (e) { failed++; }
+        done++; btn.textContent = `Завантаження… ${done}/${total}`;
+      }
+    };
+    try {
+      await Promise.all(Array.from({ length: Math.min(4, total) }, worker));
+      const ok = files.filter(Boolean);
+      if (!ok.length) { btn.textContent = 'Не вдалося завантажити'; return void reset(4000); }
+      const note = failed ? ` (без ${failed})` : '';
+      if (canShareFiles(ok)) {                                                          // телефон: чекаємо другого дотику
+        btn._files = ok; btn.disabled = false; delete btn.dataset.busy;
+        btn.textContent = `Зберегти ${ok.length} фото в галерею${note}`;
+        btn.classList.add('ready'); setTimeout(() => { if (btn._files === ok) { btn.classList.remove('ready'); reset(0); } }, 120000);
+        return;
+      }
+      const ms = saveEach(ok);                                                          // комп'ютер: звичайні файли
+      btn.textContent = `Скачуємо ${ok.length} фото${note}…`; setTimeout(() => { btn.textContent = `Готово ✓${note}`; }, ms);
+      reset(ms + 3500);
+    } catch (e) { btn.textContent = 'Не вдалося завантажити'; reset(4000); }
   }
 
   function showLogin(msg) {

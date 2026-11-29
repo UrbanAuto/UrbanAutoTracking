@@ -158,6 +158,7 @@ export async function purgeChatState(env) {
     env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'ai:u:%' OR k LIKE 'ai:g:%') AND CAST(v AS INTEGER) < ?1").bind(now - 3600000),
     env.DB.prepare("DELETE FROM kv WHERE k LIKE 'aih:%' AND CAST(json_extract(v, '$.ts') AS INTEGER) < ?1").bind(now - HIST_TTL),
     env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'cp:%' OR k LIKE 'dg:%') AND CAST(v AS INTEGER) < ?1").bind(now - 3 * 86400000),
+    env.DB.prepare("DELETE FROM kv WHERE k LIKE 'grp:%' AND CAST(json_extract(v, '$.t') AS INTEGER) < ?1").bind(now - 3 * 86400000),
   ]);
 }
 

@@ -95,7 +95,7 @@
     const body = $('detailBody'); body.textContent = '';
     body.appendChild(el('h3', null, d.car.title));
     const info = el('div', 'd-info');
-    for (const [k, v] of [['VIN', d.car.vin], ['Замовлення', d.car.order_id && '№' + d.car.order_id], ['Маршрут', d.car.route], ['Букінг', d.car.booking], ['Контейнер', d.car.container], ['Код клієнта', d.car.code], ['Створено', fmtDate(d.car.created_at)]]) {
+    for (const [k, v] of [['VIN', d.car.vin], ['Замовлення', d.car.order_id && '№' + d.car.order_id], ['Маршрут', d.car.route], ['Букінг', d.car.booking], ['Контейнер', d.car.container], ['Формування контейнера', d.car.formation && fmtDate(d.car.formation)], ['Вихід судна', d.car.ship_exit && fmtDate(d.car.ship_exit)], ['Код клієнта', d.car.code], ['Створено', fmtDate(d.car.created_at)]]) {
       if (!v) continue; const row = el('div'); row.appendChild(el('span', 'k', k)); row.appendChild(el('span', 'v', v)); info.appendChild(row);
     }
     body.appendChild(info);
@@ -265,11 +265,37 @@
   async function loadAi() {
     let c; try { c = await api('/ai'); } catch (e) { return; }
     aiDefault = c.defaultStyle; $('aiEnabled').checked = c.enabled; $('aiStyle').value = c.style;
+    renderMorningGroups(c.morningGroups || [], c.morning.targets);
     $('fortuneEnabled').checked = c.fortune.enabled; $('mEnabled').checked = c.morning.enabled; $('mWeekdays').checked = c.morning.weekdaysOnly; $('mTime').value = c.morning.time;
     $('aiTestOut').textContent = c.available ? '' : '⚠️ Workers AI не підключено до воркера.';
   }
   $('aiEnabled').addEventListener('change', async () => { try { await api('/ai', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ enabled: $('aiEnabled').checked }) }); toast($('aiEnabled').checked ? 'Спілкування увімкнено' : 'Спілкування вимкнено'); } catch (e) { toast('Не вдалося зберегти'); } });
   $('aiSave').addEventListener('click', async () => { try { await api('/ai', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ style: $('aiStyle').value }) }); toast('Стиль збережено'); } catch (e) { toast('Не вдалося зберегти'); } });
+  const STATUS_UA = { active: '', pending: 'очікує підтвердження', disabled: 'вимкнена', error: 'помилка' };
+  function renderMorningGroups(groups, targets) {
+    const all = targets == null;
+    $('mAllGroups').checked = all;
+    const box = $('mGroups'); box.textContent = '';
+    box.classList.toggle('off', all);
+    if (!groups.length) { box.appendChild(el('div', 'note small', 'Груп поки немає.')); return; }
+    for (const g of groups) {
+      const label = el('label'); const cb = document.createElement('input'); cb.type = 'checkbox'; cb.value = g.chat_id;
+      const usable = g.status === 'active';
+      cb.checked = usable && (all || targets.includes(g.chat_id)); cb.disabled = !usable;
+      label.appendChild(cb);
+      label.appendChild(document.createTextNode(' ' + (g.kind === 'work' ? '🧑‍💼 ' : '') + g.title + ' '));
+      label.appendChild(el('small', null, usable ? (g.kind === 'work' ? 'робоча група' : '') : STATUS_UA[g.status] || g.status));
+      box.appendChild(label);
+    }
+  }
+  const chosenGroups = () => [...$('mGroups').querySelectorAll('input:checked')].map((x) => x.value);
+  $('mAllGroups').addEventListener('change', async () => {
+    const all = $('mAllGroups').checked;
+    await putMorning({ targets: all ? null : chosenGroups() }, all ? 'Привітання йде в усі групи' : 'Вибрано групи');
+    $('mGroups').classList.toggle('off', all);
+    if (all) for (const cb of $('mGroups').querySelectorAll('input:not(:disabled)')) cb.checked = true;
+  });
+  $('mGroups').addEventListener('change', () => { if (!$('mAllGroups').checked) putMorning({ targets: chosenGroups() }, 'Групи збережено'); });
   const putMorning = async (m, msg) => { try { await api('/ai', { method: 'PUT', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ morning: m }) }); toast(msg); } catch (e) { toast('Не вдалося зберегти'); } };
   $('mEnabled').addEventListener('change', () => putMorning({ enabled: $('mEnabled').checked }, $('mEnabled').checked ? 'Привітання увімкнено' : 'Привітання вимкнено'));
   $('mWeekdays').addEventListener('change', () => putMorning({ weekdaysOnly: $('mWeekdays').checked }, 'Збережено'));

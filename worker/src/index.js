@@ -4,6 +4,7 @@
 //   GET  /photo/:code/:id    → фото (Telegram-токен ніколи не потрапляє до клієнта)
 
 import { handleContract, adminContracts, purgeContracts } from './contract.js';
+import { classifyLabel, fixLatin, dates as cpDates, parseDigest, isServiceMessage } from './cargoplus.js';
 import { maybeChat, purgeChatState, morningGreeting, purgeMorningMarks, adminAiGet, adminAiSet, adminAiTest, adminMorningPreview } from './chat.js';
 
 // Етапи. Бот шукає в тексті повідомлення ключові слова (укр/рос/англ).
@@ -11,17 +12,17 @@ import { maybeChat, purgeChatState, morningGreeting, purgeMorningMarks, adminAiG
 // Повідомлення CargoPlus мають вигляд «📍 Статус: Розформований», «📅 Розформування контейнера: 20.11.2026»,
 // «2015 FORD ESCAPE SE», «VIN: …». Статуси, яких я ще не бачив, треба додати сюди (regex на текст статусу).
 const STAGES = [
-  { id: 1, title: 'Викуплено з Аукціону',      re: /викуплен|выкуплен|куплен|призначен|назначен|won|bought|purchased/i },
+  { id: 1, title: 'Викуплено з Аукціону',      re: /викуплен|выкуплен|куплен|вам\s+призначено|назначен|won|bought|purchased/i },
   { id: 2, title: 'Отримання з аукціону',      re: /отриман|отримали|забра[лв]|вивез|вывез|pick.?up|picked/i },
   { id: 3, title: 'Доставка',                  re: /прийом|прием|автовоз|доставк|прямує|в дорозі|в дороге|в пути|транспорт|delivery/i },
   { id: 4, title: 'Майданчик',                 re: /майданчик|площадк|склад|yard|warehouse/i },
   { id: 5, title: 'Завантаження в контейнер',  re: /завантаж|погруз|loaded|в контейнер/i },
   { id: 6, title: 'Розформування контейнера',  re: /розформ|розвантаж|devan|unload/i },
 ];
-const CONTAINER_RE = /номер\s+контейнер[а-яіїєґ]*\s*(?:№|#|:|-)?\s*([^\n]{3,40})/i;   // «Номер контейнера: ABCDEFG2299 (MAERSK)»
+const CONTAINER_RE = /номер\s+контейнер[а-яіїєґ]*[ \t]*(?:№|#|:|-)?[ \t]*([^\n]{3,40})/i;   // «Номер контейнера: ABCDEFG2299 (MAERSK)»
 const ROUTE_RE = /маршрут\s*:\s*([^\n]{3,80})/i;   // «🧭 Маршрут: Лос-Анджелес (США) → Клайпеда (Литва)»
 const ORDER_RE = /cargoplus\.pro\/cars\/order_(\d+)/i;   // «…/cars/order_20171» — номер замовлення CargoPlus (запасний ключ авто)
-const BOOKING_RE = /(?:номер\s+)?(?:букінг[а-яіїєґ]*|booking)\s*(?:№|#|:|-)?\s*([^\n]{3,40})/i;
+const BOOKING_RE = /(?:номер\s+)?(?:букінг[а-яіїєґ]*|booking)[ \t]*(?:№|#|:|-)?[ \t]*([^\n]{3,40})/i;   // значення лише в ТОМУ Ж рядку: «Статус: Букінг» без номера не забирає наступний рядок
 
 const VIN_RE = /(?<![A-Z0-9])[A-HJ-NPR-Z0-9]{17}(?![A-Z0-9])/i;
 const TITLE_RE = /^\s*((?:19|20)\d{2}\s+[^\n]{2,})$/m;   // «2015 FORD ESCAPE SE»
@@ -75,7 +76,7 @@ const clientLink = (env, code) => `${(env.SITE_URL || '').replace(/\/$/, '')}/?c
 
 /* ───────────── API для клієнта ───────────── */
 async function apiCar(code, env) {
-  const car = await env.DB.prepare('SELECT code, vin, lot, booking, container, route, title FROM cars WHERE code = ?1').bind(code).first();
+  const car = await env.DB.prepare('SELECT code, vin, lot, booking, container, route, title, ship_exit, formation FROM cars WHERE code = ?1').bind(code).first();
   if (!car) return json(env, { error: 'not_found' }, 404);
   const { results } = await env.DB.prepare('SELECT id, stage, photo_id IS NOT NULL AS has_photo, ts FROM events WHERE code = ?1 ORDER BY ts, id').bind(code).all();
 
@@ -91,7 +92,7 @@ async function apiCar(code, env) {
   }
   for (const st of stages) st.planned = !!st.date && st.date > now;
   // Сирі тексти з групи клієнту не віддаємо — лише етап, дату й фото.
-  return json(env, { code: car.code, title: car.title, vin: car.vin, lot: car.lot, booking: car.booking, container: car.container, route: car.route, current, updated: updated || null, stages });
+  return json(env, { code: car.code, title: car.title, vin: car.vin, lot: car.lot, booking: car.booking, container: car.container, route: car.route, shipExit: car.ship_exit || null, formation: car.formation || null, current, updated: updated || null, stages });
 }
 
 async function photo(req, ctx, env, code, id) {
@@ -143,7 +144,7 @@ async function admin(req, env, url) {
   // деталі авто: етапи, фото, події
   if (req.method === 'GET' && (m = path.match(/^\/car\/([A-Za-z0-9]{6,32})$/))) {
     const code = m[1].toUpperCase();
-    const car = await env.DB.prepare('SELECT code, title, vin, lot, order_id, booking, container, route, created_at FROM cars WHERE code = ?1').bind(code).first();
+    const car = await env.DB.prepare('SELECT code, title, vin, lot, order_id, booking, container, route, ship_exit, formation, created_at FROM cars WHERE code = ?1').bind(code).first();
     if (!car) return json(env, { error: 'not_found' }, 404);
     const { results } = await env.DB.prepare('SELECT id, stage, ts, msg_id, photo_id IS NOT NULL AS photo FROM events WHERE code = ?1 ORDER BY stage, ts, id').bind(code).all();
     return json(env, { car, stages: STAGES.map((s) => s.title), events: results });
@@ -291,18 +292,19 @@ function parseInfo(text) {
   const vin = (text.match(VIN_RE) || [])[0]?.toUpperCase();
   const lot = (text.match(LOT_RE) || [])[1];
   const title = (text.match(TITLE_RE) || [])[1]?.trim();
-  const d = text.match(DATE_RE);
-  const eventTs = d ? Date.UTC(+d[3], +d[2] - 1, +d[1], 9) : null; // дата з тексту (≈полудень за Києвом)
+  const dt = cpDates(text);   // дати з тексту: розформування / формування контейнера / вихід судна (≈полудень за Києвом)
   // Для пошуку етапу прибираємо посилання, VIN, назву авто й «54 фото», щоб вони не давали хибних збігів
   const signal = text
     .replace(/https?:\/\/\S+/g, ' ').replace(new RegExp(VIN_RE.source, 'gi'), ' ')
-    .replace(TITLE_RE, ' ').replace(/\d+\s*фото/gi, ' ').replace(/VIN:?/gi, ' ').replace(new RegExp(BOOKING_RE.source, 'gi'), ' ').replace(new RegExp(CONTAINER_RE.source, 'gi'), ' ').replace(new RegExp(ROUTE_RE.source, 'gi'), ' ');
+    .replace(TITLE_RE, ' ').replace(/\d+\s*фото/gi, ' ').replace(/VIN:?/gi, ' ').replace(new RegExp(BOOKING_RE.source, 'gi'), ' ').replace(new RegExp(CONTAINER_RE.source, 'gi'), ' ').replace(new RegExp(ROUTE_RE.source, 'gi'), ' ').replace(/Статус:?[ \t]*[^\n]*/gi, ' ').replace(/вихід\s+судна[^\n]*|(?<![а-яіїєґ])формування\s+контейнера[^\n]*|прибуття\s+судна[^\n]*/gi, ' ');
   const booking = (text.match(BOOKING_RE) || [])[1]?.replace(/[\s.,;]+$/, '').trim() || null;
   const container = (text.match(CONTAINER_RE) || [])[1]?.replace(/[\s.,;]+$/, '').trim() || null;
   const orderId = (text.match(ORDER_RE) || [])[1] || null;
   const route = (text.match(ROUTE_RE) || [])[1]?.replace(/[\s.,;]+$/, '').trim() || null;
   const captionLabel = (text.match(/[A-HJ-NPR-Z0-9]{17}_([^\n]+)/i) || [])[1]?.trim() || null;   // «VIN_Видача з терміналу» → «Видача з терміналу»
-  return { vin, lot, title, eventTs, signal, booking, container, orderId, route, captionLabel };
+  const statusLabel = (text.match(/Статус:?[ \t]*([^\n]+)/i) || [])[1]?.trim() || null;
+  // Дата події залежить від етапу (див. handleMessage): розформування → дата розформування, завантаження → формування контейнера
+  return { vin, lot, title, dt, signal, booking, container, orderId, route, captionLabel, statusLabel };
 }
 
 async function handleMessage(msg, env, ctx) {
@@ -334,8 +336,13 @@ async function handleMessage(msg, env, ctx) {
     return handleCommand(msg, text, ctxKey, env);
   }
 
+  // CargoPlus: службові повідомлення ігноруємо; зведення «Одночасно оновлено N авто» (без VIN) — окрема обробка, картки не міняємо
+  if (isServiceMessage(text)) return;
+  const digest = parseDigest(text);
+  if (digest) return await handleDigest(msg, env, digest);
+
   // 1) до якого авто належить повідомлення
-  const { vin, lot, title, eventTs, signal, booking, container, orderId, route, captionLabel } = parseInfo(text);
+  const { vin, lot, title, dt, signal, booking, container, orderId, route, captionLabel, statusLabel } = parseInfo(text);
   const photos = msg.photo?.length ? msg.photo : null;
   // Зображення, надіслане «файлом» (без стиснення), теж вважаємо фото. Жодне фото не відкидаємо за розміром чи якістю.
   const doc = !photos && msg.document && /^image\//i.test(msg.document.mime_type || '') ? msg.document : null;
@@ -349,13 +356,14 @@ async function handleMessage(msg, env, ctx) {
   }
 
   // Є назва етапу (підпис «VIN_Назва» або рядок «Статус: Назва»), але в трекері такого етапу немає → повідомлення пропускаємо
-  const statusLabel = (text.match(/Статус:?\s*([^\n]+)/i) || [])[1]?.trim() || null;
   const label = captionLabel || statusLabel;
-  const tagged = /#\s*(?:етап|этап|stage)?\s*[1-9]\b/i.test(text);
-  const unknownStage = !!label && !tagged && !detectStage(signal);
+  const cls = classifyMessage(text, label, signal);   // { stage } | { out, key, label } (поза етапами) | null
+  const outside = cls?.out ? cls : null;
+  const textStage = cls?.stage || 0;
+  const unknownStage = !!label && !cls;
   const skipKey = `skip:${chatId}:${msg.message_thread_id || 0}`;
   // фото без підпису (продовження альбому) після пропущеного етапу — теж пропускаємо, щоб не потрапили в попередній етап
-  if (photoId && !text && !unknownStage) {
+  if (photoId && !text && !unknownStage && !outside) {
     const sk = await env.DB.prepare('SELECT code FROM ctx WHERE key = ?1').bind(skipKey).first();
     if (sk && Date.now() - Number(sk.code) < 10 * 60 * 1000) return;
   }
@@ -365,7 +373,7 @@ async function handleMessage(msg, env, ctx) {
   if (vin) code = (await env.DB.prepare('SELECT code FROM cars WHERE vin = ?1').bind(vin).first())?.code;
   if (!code && orderId) code = (await env.DB.prepare('SELECT code FROM cars WHERE order_id = ?1').bind(orderId).first())?.code;
   if (!code && lot) code = (await env.DB.prepare('SELECT code FROM cars WHERE lot = ?1').bind(lot).first())?.code;
-  if (!code && (vin || lot) && !unknownStage) {
+  if (!code && (vin || lot) && !unknownStage && !outside) {
     ({ code, created } = await createCar(env, { vin, lot, orderId, title: title || (vin ? `VIN ${vin}` : `Лот ${lot}`) }));
   }
   if (code && !created) {
@@ -377,36 +385,46 @@ async function handleMessage(msg, env, ctx) {
     groupEvent = await env.DB.prepare('SELECT code, stage FROM events WHERE group_id = ?1 AND chat_id = ?2 AND code <> \'\' LIMIT 1').bind(msg.media_group_id, chatId).first();
     code = groupEvent?.code;
   }
-  if (!code && msg.reply_to_message) {
+  // «Поточне авто» (reply або контекст чату) — лише для повідомлень БЕЗ власного ідентифікатора. Якщо в тексті є VIN / номер замовлення / лот,
+  // а такої картки немає, це інше авто: не прив'язуємо його до чужої картки (так раніше маршрути потрапляли не тим авто).
+  const hasId = !!(vin || orderId || lot);
+  if (!code && !hasId && msg.reply_to_message) {
     code = (await env.DB.prepare('SELECT code FROM events WHERE chat_id = ?1 AND msg_id = ?2').bind(chatId, msg.reply_to_message.message_id).first())?.code;
   }
-  if (!code) code = (await env.DB.prepare('SELECT code FROM ctx WHERE key = ?1').bind(ctxKey).first())?.code;
-  if (!code && photoId && !unknownStage) code = await bufferPhoto(env, msg, chatId, ctxKey, photoId, thumbId, uid);
-  if (unknownStage) {
-    // пропускаємо: нічого не зберігаємо (окрім букінга/контейнера/маршруту, якщо вони є), пишемо в групу, що такого етапу немає
-    await env.DB.prepare('INSERT INTO ctx (key, code) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET code = ?2').bind(skipKey, String(Date.now())).run();
-    if (code) {
-      if (booking) await env.DB.prepare('UPDATE cars SET booking = ?1 WHERE code = ?2').bind(booking, code).run();
-      if (container) await env.DB.prepare('UPDATE cars SET container = ?1 WHERE code = ?2').bind(container, code).run();
-      if (route) await env.DB.prepare('UPDATE cars SET route = ?1 WHERE code = ?2').bind(route, code).run();
-    }
+  if (!code && !hasId) code = (await env.DB.prepare('SELECT code FROM ctx WHERE key = ?1').bind(ctxKey).first())?.code;
+  if (!code && photoId && !unknownStage && !outside) code = await bufferPhoto(env, msg, chatId, ctxKey, photoId, thumbId, uid);
+  if (unknownStage || outside) {
+    // Етап «поза етапами» (Букінг, Прямує до терміналу, Видача, Оформлений, Completed) або невідомий: у кабінет не додаємо,
+    // але інформацію (букінг/контейнер/маршрут/дати) зберігаємо, а сповіщення йде в групу й у всі підключені групи.
+    // Маркер пропуску потрібен лише для фото-альбому з підписом: його безпідписні частини теж не мають потрапити в попередній етап.
+    if (photoId) await env.DB.prepare('INSERT INTO ctx (key, code) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET code = ?2').bind(skipKey, String(Date.now())).run();
+    if (code) await saveInfo(env, code, { booking, container, route, dt });
+    if (!(await once(env, `cp:${chatId}:${msg.message_id}`))) return;   // повторна доставка Telegram — не дублюємо
     const car = code ? await env.DB.prepare('SELECT title, vin FROM cars WHERE code = ?1').bind(code).first() : null;
-    await reply(env, msg, [`⚠️ Етапу «${label}» у трекері немає — повідомлення пропущено.`, car ? `🚗 ${car.title}${car.vin ? ` (VIN ${car.vin})` : ''}` : null,
-      'Доступні етапи: ' + STAGES.map((st) => `${st.id}. ${st.title}`).join('; ')].filter(Boolean).join('\n'));
+    const infoLines = [route && `🧭 Маршрут: ${route}`, container && `📦 Контейнер: ${container}`, booking && `🗒️ Букінг: ${booking}`, dt.shipExit && `🚢 Вихід судна: ${fmtDate(dt.shipExit)}`, dt.formation && `🏗️ Формування контейнера: ${fmtDate(dt.formation)}`].filter(Boolean);
+    if (outside) {
+      const shown = fixLatin(label || '').trim();
+      const lines = [`ℹ️ CargoPlus: «${shown && shown.toLowerCase() !== outside.label.toLowerCase() ? `${outside.label} / ${shown}` : outside.label}» — поза етапами трекера (у кабінет не додається)`,
+        car && `🚗 ${car.title}`, car?.vin && `VIN: ${car.vin}`, ...infoLines, car && `🔗 ${clientLink(env, code)}`].filter(Boolean);
+      await reply(env, msg, lines.join('\n'));
+      if (!msg.__quiet && code) await pushToGroups(env, chatId, code, lines.join('\n'), photoId);   // у групи — лише про відоме авто; текст без авто нікуди не пересилаємо
+    } else {
+      await reply(env, msg, [`⚠️ Етапу «${label}» у трекері немає — повідомлення пропущено.`, car ? `🚗 ${car.title}${car.vin ? ` (VIN ${car.vin})` : ''}` : null,
+        'Доступні етапи: ' + STAGES.map((st) => `${st.id}. ${st.title}`).join('; ')].filter(Boolean).join('\n'));
+      // невідомий статус: лише попередження в робочій групі, в інші групи нічого не йде (немає етапу)
+    }
     return;
   }
-  if (!code) return; // не знаємо, чиє авто — ігноруємо
+  if (!code) return; // не знаємо, чиє авто — ігноруємо (в інші групи такий текст не пересилаємо)
   await env.DB.prepare('INSERT INTO ctx (key, code) VALUES (?1, ?2) ON CONFLICT(key) DO UPDATE SET code = ?2').bind(ctxKey, code).run();
   // назва з повідомлення краща за заглушку «VIN …»
   if (title) await env.DB.prepare("UPDATE cars SET title = ?1 WHERE code = ?2 AND (title LIKE 'VIN %' OR title LIKE 'Лот %')").bind(title, code).run();
-  // букінг (номер/текст після слова «Букінг» або «Booking»)
-  if (booking) await env.DB.prepare('UPDATE cars SET booking = ?1 WHERE code = ?2').bind(booking, code).run();
-  if (container) await env.DB.prepare('UPDATE cars SET container = ?1 WHERE code = ?2').bind(container, code).run();
-  if (route) await env.DB.prepare('UPDATE cars SET route = ?1 WHERE code = ?2').bind(route, code).run();
+  // букінг, контейнер, маршрут, вихід судна, формування контейнера
+  await saveInfo(env, code, { booking, container, route, dt });
 
   // 2) який етап
-  let stage = detectStage(signal) || groupEvent?.stage;
-  if (detectStage(signal)) await env.DB.prepare('DELETE FROM ctx WHERE key = ?1').bind(skipKey).run(); // відомий етап — пропуск закінчено
+  let stage = textStage || groupEvent?.stage;
+  if (textStage) await env.DB.prepare('DELETE FROM ctx WHERE key = ?1').bind(skipKey).run(); // відомий етап — пропуск закінчено
   if (!stage && photoId) {
     // фото без підпису (наступні альбоми) — в етап останнього фото-альбому цього авто: продовження альбому належить йому,
     // а не статусу з окремого тексту. Якщо фото-альбомів ще немає — тримаємо в буфері до підписаного альбому.
@@ -421,6 +439,7 @@ async function handleMessage(msg, env, ctx) {
   }
 
   // дата: з тексту («Розформування контейнера: 20.11.2026»), інакше — час повідомлення (для пересланих — оригіналу)
+  const eventTs = textStage === 6 ? dt.unstuff : textStage === 5 ? dt.formation : null;   // розформування → його дата, завантаження → формування контейнера
   const ts = eventTs || (msg.forward_origin?.date || msg.date) * 1000;
   let added = false;
   if (stage) {
@@ -432,7 +451,7 @@ async function handleMessage(msg, env, ctx) {
       added = !!r.meta?.changes;
     }
     // Повідомлення з VIN/лотом «забирає» фото, що прийшли трохи раніше й чекали в буфері (пересилання йде паралельно)
-    if ((vin || lot) && photoId) { // забирає лише підписаний альбом: фото належать його етапу, а не статусу з окремого тексту
+    if ((vin || lot) && (photoId || captionLabel)) { // забирає підписаний альбом (або окреме повідомлення «VIN_Назва етапу», коли підпис пересилали відокремлено): фото належать його етапу, а не статусу з окремого тексту
       await env.DB.prepare("UPDATE events SET code = ?1, stage = ?2 WHERE code = '' AND chat_id = ?3 AND recv >= ?4")
         .bind(code, stage, chatId, Date.now() - 10 * 60 * 1000).run();
       await dedupePhotos(env, code);
@@ -442,20 +461,21 @@ async function handleMessage(msg, env, ctx) {
   // 3) сповіщення в чат: що саме додано. Фото-альбом без підпису мовчки дописується в етап (щоб не було десятків відповідей).
   const silentPhoto = photoId && msg.media_group_id && !text;
   if (silentPhoto) return;
-  const info = booking || container || route;
+  const info = booking || container || route || dt.shipExit || dt.formation;
   if (!stage && !info && !created && !(vin || lot)) return;
   if (stage && !added && !created && !info) return; // дубль того, що вже збережено
-  await notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized: !stage && !info && (vin || lot) });
+  await notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized: !stage && !info && (vin || lot), statusLabel: stage && !captionLabel ? statusLabel : null, shipExit: dt.shipExit, formation: dt.formation });
 }
 
 const fmtDate = (ts) => new Date(ts).toLocaleDateString('uk-UA', { timeZone: 'Europe/Kyiv' });
 
-async function notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized }) {
+async function notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized, statusLabel, shipExit, formation }) {
   const car = await env.DB.prepare('SELECT title, vin, lot, booking FROM cars WHERE code = ?1').bind(code).first();
   const lines = [created ? '🆕 Створено картку авто' : '✅ Додано в трекер', `🚗 ${car.title}`];
   if (car.vin) lines.push(`VIN: ${car.vin}`);
   if (stage) {
     lines.push(`📍 Етап ${stage}/${STAGES.length}: ${STAGES[stage - 1].title}`);
+    if (statusLabel) lines.push(`🏷 Статус CargoPlus: ${fixLatin(statusLabel)}`);
     // Пізнє фото ранішого етапу лише підвантажується в свій етап — поточний етап авто не змінюється
     const cur = (await env.DB.prepare('SELECT MAX(stage) AS m FROM events WHERE code = ?1 AND ts <= ?2').bind(code, Date.now()).first())?.m || 0;
     if (cur > stage) lines.push(`↩️ Додано до раніших етапів, поточний етап не змінено: ${cur}/${STAGES.length} (${STAGES[cur - 1].title})`);
@@ -468,6 +488,8 @@ async function notify(env, msg, { code, created, stage, ts, booking, container, 
   if (route) lines.push(`🧭 Маршрут: ${route}`);
   if (container) lines.push(`📦 Контейнер: ${container}`);
   if (booking) lines.push(`🗒️ Букінг: ${booking}`);
+  if (shipExit) lines.push(`🚢 Вихід судна: ${fmtDate(shipExit)}`);
+  if (formation) lines.push(`🏗️ Формування контейнера: ${fmtDate(formation)}`);
   if (unrecognized) lines.push('⚠️ Етап у повідомленні не розпізнано — додайте вручну: /stage 1…' + STAGES.length);
   lines.push(`🔗 ${clientLink(env, code)}`);
   await reply(env, msg, lines.join('\n'));
@@ -506,19 +528,58 @@ async function pushToGroups(env, sourceChatId, code, text, photoId) {
   const { results } = await env.DB.prepare(`
     SELECT g.chat_id FROM push_groups g
     WHERE g.status = 'active' AND g.chat_id <> ?1
-      AND (g.scope = 'all' OR EXISTS (SELECT 1 FROM push_group_cars gc WHERE gc.chat_id = g.chat_id AND gc.code = ?2))`).bind(sourceChatId, code).all();
-  for (const { chat_id } of results) {
-    try {
-      let sent = false;
-      if (photoId && text.length <= 1000) {
-        try { await tg(env, 'sendPhoto', { chat_id, photo: photoId, caption: text }); sent = true; } catch (e) { /* напр. файл-зображення — шлемо текстом */ }
-      }
-      if (!sent) await tg(env, 'sendMessage', { chat_id, text, disable_web_page_preview: true });
-    } catch (e) {
-      console.error('push', chat_id, String(e));
-      // бота видалили з групи / група не існує — позначаємо, щоб це було видно в адмінці
-      await env.DB.prepare("UPDATE push_groups SET status = 'error', last_error = ?2 WHERE chat_id = ?1").bind(chat_id, String(e).slice(0, 200)).run();
+      AND (g.scope = 'all' OR (?2 IS NOT NULL AND EXISTS (SELECT 1 FROM push_group_cars gc WHERE gc.chat_id = g.chat_id AND gc.code = ?2)))`).bind(sourceChatId, code ?? null).all();
+  for (const { chat_id } of results) await sendGroupMessage(env, chat_id, text, photoId);
+}
+
+/** Одне повідомлення в групу сповіщень; якщо бота видалили з групи — позначаємо це в адмінці. */
+async function sendGroupMessage(env, chat_id, text, photoId) {
+  try {
+    let sent = false;
+    if (photoId && text.length <= 1000) {
+      try { await tg(env, 'sendPhoto', { chat_id, photo: photoId, caption: text }); sent = true; } catch (e) { /* напр. файл-зображення — шлемо текстом */ }
     }
+    if (!sent) await tg(env, 'sendMessage', { chat_id, text, disable_web_page_preview: true });
+  } catch (e) {
+    console.error('push', chat_id, String(e));
+    // бота видалили з групи / група не існує — позначаємо, щоб це було видно в адмінці
+    await env.DB.prepare("UPDATE push_groups SET status = 'error', last_error = ?2 WHERE chat_id = ?1").bind(chat_id, String(e).slice(0, 200)).run();
+  }
+}
+
+/** Зведення «Одночасно оновлено N авто — списком»: у ньому немає VIN, лише назви. Картки НЕ міняємо — лише повідомляємо. */
+async function handleDigest(msg, env, d) {
+  const chatId = String(msg.chat.id);
+  if (!(await once(env, `dg:${chatId}:${msg.message_id}`))) return;   // повторна доставка Telegram
+  const { results: cars } = await env.DB.prepare('SELECT code, title FROM cars').all();
+  const norm = (x) => String(x).toLowerCase().replace(/\s+/g, ' ').trim();
+  const byTitle = new Map();
+  for (const c of cars) { const k = norm(c.title); byTitle.set(k, [...(byTitle.get(k) || []), c]); }
+  const matched = []; let ambiguous = 0;
+  for (const it of d.items) {
+    const hit = byTitle.get(norm(it.title));
+    if (!hit) continue;
+    if (hit.length > 1) { ambiguous++; continue; }       // кілька авто з однаковою назвою — не вгадуємо
+    matched.push({ ...it, car: hit[0] });
+  }
+  const describe = (m) => {
+    if (m.kind === 'маршрут') return `🧭 ${m.value}`;
+    const v = fixLatin(m.value), c = classifyLabel(v);
+    return `🏷 ${v}` + (c?.stage ? ` (етап ${c.stage}/${STAGES.length})` : c?.out ? ' (поза етапами)' : ' (статус невідомий)');
+  };
+  const head = `📋 CargoPlus: одночасно оновлено ${d.n} авто (зведення — картки не змінюються)`;
+  const build = (list) => [head, list.length ? `У вашому трекері: ${list.length}` : 'Серед авто в трекері змін немає',
+    ...list.slice(0, 20).map((m) => `• ${m.car.title} — ${describe(m)}`), list.length > 20 ? `… і ще ${list.length - 20}` : null].filter(Boolean).join('\n');
+  await reply(env, msg, build(matched) + (ambiguous ? `\n⚠️ Пропущено неоднозначних назв: ${ambiguous}` : ''));
+  if (msg.__quiet) return;
+  // групи сповіщень: «усі авто» — усе зведення, «вибрані» — лише їхні авто (і лише якщо вони там є)
+  const { results: groups } = await env.DB.prepare("SELECT chat_id, scope FROM push_groups WHERE status = 'active' AND chat_id <> ?1").bind(chatId).all();
+  const { results: sel } = await env.DB.prepare('SELECT chat_id, code FROM push_group_cars').all();
+  for (const g of groups) {
+    const mine = new Set(sel.filter((x) => x.chat_id === g.chat_id).map((x) => x.code));
+    const list = g.scope === 'all' ? matched : matched.filter((m) => mine.has(m.car.code));
+    if (g.scope !== 'all' && !list.length) continue;
+    await sendGroupMessage(env, g.chat_id, build(list), null);
   }
 }
 
@@ -552,15 +613,40 @@ async function bufferPhoto(env, msg, chatId, ctxKey, photoId, thumbId, uid) {
   return null; // фото вже збережено; далі обробляти нічого
 }
 
-function detectStage(text) {
-  const tag = text.match(/#\s*(?:етап|этап|stage)?\s*([1-9])\b/i);
-  if (tag && +tag[1] <= STAGES.length) return +tag[1];
-  // Якщо є «Статус: …» — вирішує він; інакше шукаємо слова в усьому тексті
-  const status = (text.match(/Статус:?\s*([^\n]+)/i) || [])[1];
-  const hay = status || text;
+/** Старі слова-ключі (укр/рос/англ) для довільного тексту без «Статус:»; найдальший збіг. */
+function legacyStage(text) {
   let best = 0;
-  for (const s of STAGES) if (s.re.test(hay)) best = s.id; // при кількох збігах — найдальший етап
+  for (const st of STAGES) if (st.re.test(text)) best = st.id;
   return best;
+}
+
+/** Що це за повідомлення: { stage } | { out, key, label } (статус поза етапами) | null. Явний тег #етап3 має пріоритет. */
+function classifyMessage(text, label, signal) {
+  const tag = text.match(/#\s*(?:етап|этап|stage)?\s*([1-9])\b/i);
+  if (tag && +tag[1] <= STAGES.length) return { stage: +tag[1] };
+  if (label) { const c = classifyLabel(label); if (c) return c; const l = legacyStage(fixLatin(label)); return l ? { stage: l } : null; }
+  // без підпису й «Статус:» — перший змістовний рядок («Вам призначено авто», «Авто завантажено в контейнер», «Розформування контейнера: …»)
+  for (const line of signal.split('\n').map((x) => x.replace(/[^\p{L}\p{N}\s:]/gu, ' ').trim()).filter(Boolean)) {
+    const c = classifyLabel(line);
+    if (c?.stage) return c;
+  }
+  const l = legacyStage(signal);
+  return l ? { stage: l } : null;
+}
+
+/** Зберігає дані авто з повідомлення (нічого не затираючи порожнім). */
+async function saveInfo(env, code, { booking, container, route, dt }) {
+  if (booking) await env.DB.prepare('UPDATE cars SET booking = ?1 WHERE code = ?2').bind(booking, code).run();
+  if (container) await env.DB.prepare('UPDATE cars SET container = ?1 WHERE code = ?2').bind(container, code).run();
+  if (route) await env.DB.prepare('UPDATE cars SET route = ?1 WHERE code = ?2').bind(route, code).run();
+  if (dt?.shipExit) await env.DB.prepare('UPDATE cars SET ship_exit = ?1 WHERE code = ?2').bind(dt.shipExit, code).run();
+  if (dt?.formation) await env.DB.prepare('UPDATE cars SET formation = ?1 WHERE code = ?2').bind(dt.formation, code).run();
+}
+
+/** true, якщо цей ключ бачимо вперше (захист від повторної доставки одного й того ж повідомлення Telegram). */
+async function once(env, key) {
+  const r = await env.DB.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?1, ?2)').bind(key, String(Date.now())).run();
+  return !!r.meta?.changes;
 }
 
 async function createCar(env, { vin, lot, orderId, title }) {

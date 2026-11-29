@@ -13,7 +13,7 @@
 const CYR2LAT = { А: 'A', В: 'B', Е: 'E', К: 'K', М: 'M', Н: 'H', О: 'O', Р: 'P', С: 'C', Т: 'T', Х: 'X', І: 'I', а: 'a', е: 'e', о: 'o', р: 'p', с: 'c', х: 'x', у: 'y', і: 'i' };
 /** У словах, де є хоч одна латинська літера, кириличні двійники замінюються на латинські. Чисто українські слова не чіпаємо. */
 export function fixLatin(s) {
-  return String(s ?? '').replace(/[\p{L}'’-]+/gu, (w) => (/[A-Za-z]/.test(w) ? w.replace(/[А-ЯІа-яі]/g, (ch) => CYR2LAT[ch] || ch) : w));
+  return String(s ?? '').normalize('NFC').replace(/[\p{L}'’-]+/gu, (w) => (/[A-Za-z]/.test(w) ? w.replace(/[А-ЯІа-яі]/g, (ch) => CYR2LAT[ch] || ch) : w));
 }
 
 /* ───────────── статуси → етапи трекера ───────────── */
@@ -35,7 +35,7 @@ export const STATUS_RULES = [
 
 /** Назва статусу/етапу → { stage } | { out, key, label } | null (невідомий). */
 export function classifyLabel(label) {
-  const t = fixLatin(String(label || '')).trim();
+  const t = fixLatin(String(label || '')).trim();   // fixLatin також робить NFC («и»+U+0306 → «й»)
   if (!t) return null;
   for (const r of STATUS_RULES) if (r.re.test(t)) return r.out ? { out: true, key: r.key, label: r.label } : { stage: r.stage };
   return null;
@@ -67,7 +67,7 @@ export const dates = (text) => ({
 /* ───────────── зведення «Одночасно оновлено N авто» ───────────── */
 /** Повертає { n, items:[{title, kind:'маршрут'|'статус', value}], more } або null, якщо це не зведення. */
 export function parseDigest(text) {
-  const t = String(text || '');
+  const t = String(text || '').normalize('NFC');
   if (!/Одночасно\s+оновлено\s+\d+\s+авто|надсилаю\s+одним\s+списком/i.test(t)) return null;
   const n = +((t.match(/оновлено\s+(\d+)/i) || [])[1] || 0);
   const items = [];

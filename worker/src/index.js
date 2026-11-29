@@ -309,7 +309,8 @@ function parseInfo(text) {
 
 async function handleMessage(msg, env, ctx) {
   const chatId = String(msg.chat.id);
-  const text = (msg.text || msg.caption || '').trim();
+  // NFC: Telegram інколи надсилає «й» як «и» + U+0306 (дві частини) — без нормалізації слова на кшталт «Майданчик» не розпізнаються
+  const text = (msg.text || msg.caption || '').normalize('NFC').trim();
   // Бізнес-чат (режим «Секретар»): беремо лише вхідні від співрозмовника, без команд
   if (msg.business_connection_id && (msg.from?.id !== msg.chat.id || text.startsWith('/'))) return;
   const ctxKey = `${chatId}:${msg.message_thread_id || 0}`;

@@ -49,7 +49,7 @@ const VALIDATORS = {
     return { value: d };
   },
   address(v) {
-    const a = v.replace(/\s+/g, ' ').trim();
+    const a = normalizeAddress(v);
     return a.length < 8 || a.length > 250 ? { error: 'надто коротка або задовга адреса' } : { value: a };
   },
   phone(v) {
@@ -65,6 +65,40 @@ const VALIDATORS = {
   },
 };
 
+/** Адреса: зайві пробіли й розділові знаки по краях; пробіл після скорочень («м.Шпола» → «м. Шпола», «буд 64» → «буд. 64»). */
+export function normalizeAddress(v) {
+  return String(v).replace(/\s+/g, ' ').trim().replace(/^[\s,;.-]+|[\s,;-]+$/g, '')
+    .replace(/(?<![А-Яа-яІіЇїЄєҐґA-Za-z])(м|вул|просп|пров|обл|буд|кв|оф|смт|бул|пл)\.(?=[А-ЯІЇЄҐA-Z0-9])/g, '$1. ')
+    .replace(/(?<![А-Яа-яІіЇїЄєҐґA-Za-z])(буд|кв|оф)\s+(?=\d)/gi, '$1. ');
+}
+
+const PATRONYMIC = /(?:ович|евич|йович|ич|івна|ївна|овна|евна|ічна|ична)$/i;
+const ADDRESS_MARK = /(?:^|\s)(?:м\.|місто|вул\.|вулиця|просп\.|пров\.|буд\.|буд\s+\d|обл\.|область|кв\.|смт|с\.)/i;
+const isFullName = (s) => {
+  const w = s.trim().split(/\s+/);
+  return w.length === 3 && w.every((x) => new RegExp(`^${NAME_WORD}$`).test(x)) && PATRONYMIC.test(w[2]);
+};
+
+/** Один рядок без підписів: «Прізвище Ім'я По батькові область, місто, вулиця … РНОКПП [телефон]» → { name, taxId, phone, address }. */
+export function splitFreeLine(line) {
+  const out = {}, rest = [];
+  for (const t of String(line).trim().split(/\s+/)) {
+    if (/^\d{10}$/.test(t)) { if (t.startsWith('0')) out.phone ||= t; else out.taxId ||= t; continue; }       // РНОКПП не починається з 0
+    if (/^\+?380\d{9}$/.test(t)) { out.phone ||= t; continue; }
+    rest.push(t);
+  }
+  // ім'я — на початку рядка: три слова з по батькові, або два слова, якщо далі йде адреса
+  const caps = [];
+  for (const w of rest) { if (caps.length < 3 && new RegExp(`^${NAME_WORD}$`).test(w)) caps.push(w); else break; }
+  let n = 0;
+  if (caps.length === 3 && PATRONYMIC.test(caps[2])) n = 3;
+  else if (caps.length >= 2 && rest.length > 2 && !PATRONYMIC.test(caps[1])) n = 2;
+  if (n && (out.taxId || out.phone || ADDRESS_MARK.test(' ' + rest.slice(n).join(' ')))) { out.name = rest.slice(0, n).join(' '); rest.splice(0, n); }
+  const address = rest.join(' ').trim();
+  if (address) out.address = address;
+  return out;
+}
+
 /** Розбирає повідомлення → { fields, errors, recognized }. Рядки «Поле: значення» мають пріоритет, решту намагаємось розпізнати за виглядом. */
 export function parseClientData(text) {
   const raw = {}; let current = null;
@@ -73,7 +107,13 @@ export function parseClientData(text) {
     let hit = null;
     for (const [f, re] of LABELS) { const m = line.match(re); if (m) { hit = [f, m[1].trim()]; break; } }
     if (hit) { current = hit[0]; raw[current] = hit[1]; continue; }
-    if (current === 'address') { raw.address = (raw.address + ' ' + line).trim(); continue; }   // адреса може займати кілька рядків
+    if (current === 'address') {                                                                 // адреса може займати кілька рядків,
+      if (/^\d{10}$/.test(line)) { if (line.startsWith('0')) raw.phone = line; else raw.taxId = line; continue; }   // але ПІБ / РНОКПП / телефон, що йдуть
+      if (isFullName(line)) { raw.name = line; continue; }                                                           // окремими рядками після неї, — це не адреса
+      const sp = splitFreeLine(line);
+      if (sp.name || sp.taxId || sp.phone) { for (const k of ['name', 'taxId', 'phone']) if (sp[k]) raw[k] = sp[k]; if (sp.address) raw.address = (raw.address + ' ' + sp.address).trim(); continue; }
+      raw.address = (raw.address + ' ' + line).trim(); continue;
+    }
     // без підпису: розпізнаємо за виглядом
     const digits = line.replace(/\D/g, '');
     const phoneLike = /^[+\d()\s-]{9,20}$/.test(line) && normalizePhone(line) && (line.startsWith('+') || /[\s()-]/.test(line) || digits.startsWith('0') || digits.length === 12);
@@ -81,7 +121,10 @@ export function parseClientData(text) {
     else if (/^\d{10}$/.test(line)) raw.taxId = line;
     else if (/^\d[\d\s\u00a0]{0,8}(?:[.,]\d{1,2})?\s*(?:грн|₴)?\.?$/i.test(line) && digits.length <= 7) raw.deposit = line;   // просто «4500» — відповідь на питання про суму
     else if (new RegExp(`^${NAME_WORD}(?:\\s+${NAME_WORD}){1,3}$`).test(line)) raw.name = line;
-    else if (/(?:^|\s)(?:м\.|місто|вул\.|вулиця|просп\.|пров\.|буд\.|обл\.|кв\.)/i.test(line)) raw.address = line;
+    else if (ADDRESS_MARK.test(line) || /(?<!\d)\d{10}(?!\d)/.test(line)) {                          // рядок без підписів із кількома даними: розкладаємо
+      const sp = splitFreeLine(line);
+      for (const k of ['name', 'taxId', 'phone', 'address']) if (sp[k]) raw[k] = sp[k];
+    }
   }
   const fields = {}, errors = [];
   for (const [f, v] of Object.entries(raw)) {

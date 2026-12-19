@@ -280,6 +280,9 @@ async function webhook(req, env, ctx) {
   if (msg) {
     try { await handleMessage(msg, env, ctx); } catch (e) { console.error('handleMessage', e); }
   }
+  if (update.callback_query) {
+    try { await handleCallback(update.callback_query, env); } catch (e) { console.error('callback', e); }
+  }
   return new Response('ok'); // завжди 200, щоб Telegram не повторював «биті» повідомлення
 }
 
@@ -515,7 +518,89 @@ async function notify(env, msg, { code, created, stage, ts, booking, container, 
   lines.push(`🔗 ${clientLink(env, code)}`);
   await reply(env, msg, lines.join('\n'));
   // Пуш у підключені групи (крім групи-джерела, яка вже отримала відповідь, і крім імпорту історії та попереджень)
-  if (!msg.__quiet && !unrecognized) await pushToGroups(env, String(msg.chat.id), code, lines.filter((l) => !l.startsWith('⚠️')).join('\n'), photoId);
+  const pushText = lines.filter((l) => !l.startsWith('⚠️')).join('\n');
+  if (!msg.__quiet && !unrecognized) await pushToGroups(env, String(msg.chat.id), code, pushText, photoId);
+  // Нове авто (картку щойно створено) → питаємо, у які підключені групи його додати
+  if (created && !msg.__quiet && !msg.business_connection_id) {
+    try { await askWhichGroups(env, msg, code, car.title, car.vin, pushText, photoId, stage); } catch (e) { console.error('askWhichGroups', e); }
+  }
+}
+
+/* ───────────── вибір груп для нового авто ───────────── */
+// Коли в чаті з'являється НОВЕ авто (напр. «🚗 Вам призначено авто» від CargoPlus), бот питає, у які підключені групи його додати.
+// Кнопка групи прив'язує авто до неї (push_group_cars) і одразу дублює туди інформацію про авто; далі оновлення йдуть у групу самі.
+// Групи зі scope «all» не пропонуємо: вони й так отримують усе.
+async function offerGroups(env, sourceChatId) {
+  const { results } = await env.DB.prepare("SELECT chat_id, title FROM push_groups WHERE status = 'active' AND scope <> 'all' AND chat_id <> ?1 ORDER BY created_at").bind(sourceChatId).all();
+  return results;
+}
+
+async function askWhichGroups(env, msg, code, title, vin, text, photoId, stage) {
+  const groups = await offerGroups(env, String(msg.chat.id));
+  if (!groups.length) return;   // немає куди додавати — нічого не питаємо
+  await env.DB.prepare('INSERT INTO kv (k, v) VALUES (?1, ?2) ON CONFLICT(k) DO UPDATE SET v = ?2')
+    .bind(`ask:${code}`, JSON.stringify({ t: Date.now(), x: text, p: photoId || null, s: stage || 0 })).run();
+  await tg(env, 'sendMessage', {
+    chat_id: msg.chat.id, message_thread_id: msg.message_thread_id, disable_web_page_preview: true,
+    text: askText(title, vin, []), reply_markup: askKeyboard(code, groups, new Set()),
+  });
+}
+
+const askText = (title, vin, added) => [`❓ Куди додати авто?`, `🚗 ${title}${vin ? ` (VIN ${vin})` : ''}`,
+  added.length ? `✅ Додано: ${added.join(', ')}` : null, '', 'Натисніть групу — одразу надішлю їй інформацію про авто. Далі оновлення по ньому йтимуть туди самі.'].filter((l) => l !== null).join('\n');
+
+function askKeyboard(code, groups, added) {
+  const rows = groups.map((g) => [{ text: `${added.has(g.chat_id) ? '✅' : '📣'} ${String(g.title || g.chat_id).slice(0, 40)}`, callback_data: `ag:${code}:${g.chat_id}` }]);
+  rows.push([{ text: added.size ? '✔️ Готово' : '🚫 Нікуди не додавати', callback_data: `ag:${code}:x` }]);
+  return { inline_keyboard: rows };
+}
+
+/** Текст для групи: те, що бот написав при створенні авто (+ поточний етап, якщо авто вже рушило далі). */
+async function groupInfoText(env, code, car) {
+  const saved = await env.DB.prepare('SELECT v FROM kv WHERE k = ?1').bind(`ask:${code}`).first();
+  let s = null; try { s = saved ? JSON.parse(saved.v) : null; } catch { /* пошкоджений запис — збираємо текст заново */ }
+  const cur = (await env.DB.prepare('SELECT MAX(stage) AS m FROM events WHERE code = ?1 AND ts <= ?2').bind(code, Date.now()).first())?.m || 0;
+  const now = cur ? `📍 Зараз етап ${cur}/${STAGES.length}: ${STAGES[cur - 1].title}` : null;
+  const lines = s?.x ? s.x.split('\n') : [`✅ Додано в трекер`, `🚗 ${car.title}`, car.vin && `VIN: ${car.vin}`, `🔗 ${clientLink(env, code)}`].filter(Boolean);
+  if (now && cur > (s?.s || 0)) { const i = lines.findIndex((l) => l.startsWith('🔗')); lines.splice(i < 0 ? lines.length : i, 0, now); }
+  return { text: lines.join('\n'), photoId: s?.p || null };
+}
+
+async function handleCallback(cq, env) {
+  const answer = (text, alert = false) => tg(env, 'answerCallbackQuery', { callback_query_id: cq.id, text, show_alert: alert }).catch(() => {});
+  const m = /^ag:([A-Za-z0-9]{8}):(-?\d{5,20}|x)$/.exec(cq.data || '');
+  const msg = cq.message;
+  if (!m || !msg?.chat) return void await answer();
+  const chatId = String(msg.chat.id);
+  if (!(env.ALLOWED_CHATS || '').split(',').map((s) => s.trim()).includes(chatId)) return void await answer();   // кнопки працюють лише в робочих чатах
+  const [, code, target] = m;
+  const car = await env.DB.prepare('SELECT title, vin FROM cars WHERE code = ?1').bind(code).first();
+  const edit = (text, markup) => tg(env, 'editMessageText', { chat_id: msg.chat.id, message_id: msg.message_id, text, disable_web_page_preview: true, reply_markup: markup || { inline_keyboard: [] } }).catch((e) => { if (!/not modified/i.test(String(e))) console.error('edit', String(e)); });
+  if (!car) { await answer('Авто вже видалено', true); return void await edit('🗑 Авто видалено — додавати нікуди.'); }
+
+  const groups = await offerGroups(env, chatId);
+  const links = async () => new Set((await env.DB.prepare('SELECT chat_id FROM push_group_cars WHERE code = ?1').bind(code).all()).results.map((r) => r.chat_id));
+  const finish = async (added) => {
+    await env.DB.prepare('DELETE FROM kv WHERE k = ?1').bind(`ask:${code}`).run();
+    const names = groups.filter((g) => added.has(g.chat_id)).map((g) => g.title || g.chat_id);
+    await edit(`🚗 ${car.title}${car.vin ? ` (VIN ${car.vin})` : ''}\n` + (names.length ? `✅ Додано в: ${names.join(', ')}` : '🚫 У групи не додавали (авто лише в кабінеті).'));
+  };
+
+  if (target === 'x') { await answer('Готово'); return void await finish(await links()); }
+
+  const g = groups.find((x) => x.chat_id === target);
+  if (!g) { await answer('Ця група вже недоступна', true); return void await edit(askText(car.title, car.vin, []), askKeyboard(code, groups, await links())); }
+  const r = await env.DB.prepare('INSERT OR IGNORE INTO push_group_cars (chat_id, code) VALUES (?1, ?2)').bind(g.chat_id, code).run();
+  if (!r.meta?.changes) return void await answer('Вже додано в цю групу');   // повторне натискання — нічого не дублюємо
+  const { text, photoId } = await groupInfoText(env, code, car);
+  if (!(await sendGroupMessage(env, g.chat_id, text, photoId))) {
+    await env.DB.prepare('DELETE FROM push_group_cars WHERE chat_id = ?1 AND code = ?2').bind(g.chat_id, code).run();   // не доставлено — прив'язку скасовуємо
+    return void await answer('Не вдалося надіслати в групу. Перевірте, що бот ще в ній.', true);
+  }
+  await answer(`Додано в «${g.title || g.chat_id}»`);
+  const added = await links();
+  if (groups.every((x) => added.has(x.chat_id))) return void await finish(added);   // додано в усі — питання закрито
+  await edit(askText(car.title, car.vin, groups.filter((x) => added.has(x.chat_id)).map((x) => x.title || x.chat_id)), askKeyboard(code, groups, added));
 }
 
 /* ───────────── привітання в новій групі ───────────── */
@@ -561,10 +646,12 @@ async function sendGroupMessage(env, chat_id, text, photoId) {
       try { await tg(env, 'sendPhoto', { chat_id, photo: photoId, caption: text }); sent = true; } catch (e) { /* напр. файл-зображення — шлемо текстом */ }
     }
     if (!sent) await tg(env, 'sendMessage', { chat_id, text, disable_web_page_preview: true });
+    return true;
   } catch (e) {
     console.error('push', chat_id, String(e));
     // бота видалили з групи / група не існує — позначаємо, щоб це було видно в адмінці
     await env.DB.prepare("UPDATE push_groups SET status = 'error', last_error = ?2 WHERE chat_id = ?1").bind(chat_id, String(e).slice(0, 200)).run();
+    return false;
   }
 }
 

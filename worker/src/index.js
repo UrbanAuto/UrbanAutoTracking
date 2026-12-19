@@ -416,7 +416,7 @@ async function handleMessage(msg, env, ctx) {
     const infoLines = [route && `🧭 Маршрут: ${route}`, container && `📦 Контейнер: ${container}`, booking && `🗒️ Букінг: ${booking}`, dt.shipExit && `🚢 Вихід судна: ${fmtDate(dt.shipExit)}`, dt.formation && `🏗️ Формування контейнера: ${fmtDate(dt.formation)}`].filter(Boolean);
     if (outside) {
       const shown = fixLatin(label || '').trim();
-      const lines = [`ℹ️ CargoPlus: «${shown && shown.toLowerCase() !== outside.label.toLowerCase() ? `${outside.label} / ${shown}` : outside.label}» — поза етапами трекера (у кабінет не додається)`,
+      const lines = [`ℹ️ «${shown && shown.toLowerCase() !== outside.label.toLowerCase() ? `${outside.label} / ${shown}` : outside.label}» — поза етапами трекера (у кабінет не додається)`,
         car && `🚗 ${car.title}`, car?.vin && `VIN: ${car.vin}`, ...infoLines, car && `🔗 ${clientLink(env, code)}`].filter(Boolean);
       await reply(env, msg, lines.join('\n'));
       if (!msg.__quiet && code) await pushToGroups(env, chatId, code, lines.join('\n'), photoId);   // у групи — лише про відоме авто; текст без авто нікуди не пересилаємо
@@ -499,7 +499,7 @@ async function notify(env, msg, { code, created, stage, ts, booking, container, 
   if (car.vin) lines.push(`VIN: ${car.vin}`);
   if (stage) {
     lines.push(`📍 Етап ${stage}/${STAGES.length}: ${STAGES[stage - 1].title}`);
-    if (statusLabel) lines.push(`🏷 Статус CargoPlus: ${fixLatin(statusLabel)}`);
+    if (statusLabel) lines.push(`🏷 Статус: ${fixLatin(statusLabel)}`);
     // Пізнє фото ранішого етапу лише підвантажується в свій етап — поточний етап авто не змінюється
     const cur = (await env.DB.prepare('SELECT MAX(stage) AS m FROM events WHERE code = ?1 AND ts <= ?2').bind(code, Date.now()).first())?.m || 0;
     if (cur > stage) lines.push(`↩️ Додано до раніших етапів, поточний етап не змінено: ${cur}/${STAGES.length} (${STAGES[cur - 1].title})`);
@@ -675,7 +675,7 @@ async function handleDigest(msg, env, d) {
     const v = fixLatin(m.value), c = classifyLabel(v);
     return `🏷 ${v}` + (c?.stage ? ` (етап ${c.stage}/${STAGES.length})` : c?.out ? ' (поза етапами)' : ' (статус невідомий)');
   };
-  const head = `📋 CargoPlus: одночасно оновлено ${d.n} авто (зведення — картки не змінюються)`;
+  const head = `📋 Одночасно оновлено ${d.n} авто (зведення — картки не змінюються)`;
   const build = (list) => [head, list.length ? `У вашому трекері: ${list.length}` : 'Серед авто в трекері змін немає',
     ...list.slice(0, 20).map((m) => `• ${m.car.title} — ${describe(m)}`), list.length > 20 ? `… і ще ${list.length - 20}` : null].filter(Boolean).join('\n');
   await reply(env, msg, build(matched) + (ambiguous ? `\n⚠️ Пропущено неоднозначних назв: ${ambiguous}` : ''));

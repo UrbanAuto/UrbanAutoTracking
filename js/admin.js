@@ -95,7 +95,7 @@
     const body = $('detailBody'); body.textContent = '';
     body.appendChild(el('h3', null, d.car.title));
     const info = el('div', 'd-info');
-    for (const [k, v] of [['VIN', d.car.vin], ['Замовлення', d.car.order_id && '№' + d.car.order_id], ['Маршрут', d.car.route], ['Букінг', d.car.booking], ['Контейнер', d.car.container], ['Формування контейнера', d.car.formation && fmtDate(d.car.formation)], ['Вихід судна', d.car.ship_exit && fmtDate(d.car.ship_exit)], ['Код клієнта', d.car.code], ['Створено', fmtDate(d.car.created_at)]]) {
+    for (const [k, v] of [['VIN', d.car.vin], ['Замовлення', d.car.order_id && '№' + d.car.order_id], ['Маршрут', d.car.route], ['Букінг', d.car.booking], ['Контейнер', d.car.container], ['Формування контейнера', d.car.formation && fmtDate(d.car.formation)], ['Вихід судна', d.car.ship_exit && fmtDate(d.car.ship_exit)], ['Прибуття судна', d.car.ship_entry && fmtDate(d.car.ship_entry)], ['Код клієнта', d.car.code], ['Створено', fmtDate(d.car.created_at)]]) {
       if (!v) continue; const row = el('div'); row.appendChild(el('span', 'k', k)); row.appendChild(el('span', 'v', v)); info.appendChild(row);
     }
     body.appendChild(info);

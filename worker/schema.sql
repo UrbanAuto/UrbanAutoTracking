@@ -6,6 +6,7 @@ CREATE TABLE IF NOT EXISTS cars (
   container TEXT,                 -- номер контейнера
   route TEXT,                     -- маршрут («Лос-Анджелес (США) → Клайпеда (Литва)»)
   ship_exit INTEGER,              -- вихід судна (мс, дата з CargoPlus)
+  ship_entry INTEGER,             -- прибуття судна в порт призначення / судозахід (мс, дата з CargoPlus)
   formation INTEGER,              -- формування контейнера (мс, дата з CargoPlus)
   order_id TEXT,                  -- номер замовлення CargoPlus (…/cars/order_20171)
   title TEXT NOT NULL,

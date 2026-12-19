@@ -4,8 +4,8 @@
 //   GET  /photo/:code/:id    → фото (Telegram-токен ніколи не потрапляє до клієнта)
 
 import { handleContract, adminContracts, purgeContracts } from './contract.js';
-import { classifyLabel, fixLatin, dates as cpDates, parseDigest, isServiceMessage } from './cargoplus.js';
-import { maybeChat, purgeChatState, morningGreeting, purgeMorningMarks, adminAiGet, adminAiSet, adminAiTest, adminMorningPreview } from './chat.js';
+import { classifyLabel, fixLatin, dates as cpDates, parseDigest, isServiceMessage, ARRIVAL_LINE_RE } from './cargoplus.js';
+import { maybeChat, purgeChatState, morningGreeting, purgeMorningMarks, adminAiGet, adminAiSet, adminAiTest, adminMorningPreview, KYIV } from './chat.js';
 
 // Етапи. Бот шукає в тексті повідомлення ключові слова (укр/рос/англ).
 // Явно вказати етап можна й так: #етап3 або #3. Слова підлаштуємо під ваші реальні повідомлення.
@@ -34,6 +34,7 @@ export default {
   // щохвилини (див. [triggers] у wrangler.toml)
   async scheduled(event, env, ctx) { ctx.waitUntil(flushBuffer(env)); ctx.waitUntil(purgeContracts(env).catch((e) => console.error('purge', String(e).slice(0, 120))));
     ctx.waitUntil(morningGreeting(env, new Date(event.scheduledTime)).catch((e) => console.error('morning', String(e).slice(0, 120))));
+    ctx.waitUntil(portReminders(env, new Date(event.scheduledTime)).catch((e) => console.error('port7', String(e).slice(0, 120))));
     if (new Date(event.scheduledTime).getUTCMinutes() === 0) ctx.waitUntil(Promise.all([purgeChatState(env), purgeMorningMarks(env)]).catch((e) => console.error('purgeChat', String(e).slice(0, 120)))); },
   async fetch(req, env, ctx) {
     const url = new URL(req.url);
@@ -76,7 +77,7 @@ const clientLink = (env, code) => `${(env.SITE_URL || '').replace(/\/$/, '')}/?c
 
 /* ───────────── API для клієнта ───────────── */
 async function apiCar(code, env) {
-  const car = await env.DB.prepare('SELECT code, vin, lot, booking, container, route, title, ship_exit, formation FROM cars WHERE code = ?1').bind(code).first();
+  const car = await env.DB.prepare('SELECT code, vin, lot, booking, container, route, title, ship_exit, ship_entry, formation FROM cars WHERE code = ?1').bind(code).first();
   if (!car) return json(env, { error: 'not_found' }, 404);
   const { results } = await env.DB.prepare('SELECT id, stage, photo_id IS NOT NULL AS has_photo, ts FROM events WHERE code = ?1 ORDER BY ts, id').bind(code).all();
 
@@ -92,7 +93,7 @@ async function apiCar(code, env) {
   }
   for (const st of stages) st.planned = !!st.date && st.date > now;
   // Сирі тексти з групи клієнту не віддаємо — лише етап, дату й фото.
-  return json(env, { code: car.code, title: car.title, vin: car.vin, lot: car.lot, booking: car.booking, container: car.container, route: car.route, shipExit: car.ship_exit || null, formation: car.formation || null, current, updated: updated || null, stages });
+  return json(env, { code: car.code, title: car.title, vin: car.vin, lot: car.lot, booking: car.booking, container: car.container, route: car.route, shipExit: car.ship_exit || null, shipEntry: car.ship_entry || null, formation: car.formation || null, current, updated: updated || null, stages });
 }
 
 async function photo(req, ctx, env, code, id) {
@@ -144,7 +145,7 @@ async function admin(req, env, url) {
   // деталі авто: етапи, фото, події
   if (req.method === 'GET' && (m = path.match(/^\/car\/([A-Za-z0-9]{6,32})$/))) {
     const code = m[1].toUpperCase();
-    const car = await env.DB.prepare('SELECT code, title, vin, lot, order_id, booking, container, route, ship_exit, formation, created_at FROM cars WHERE code = ?1').bind(code).first();
+    const car = await env.DB.prepare('SELECT code, title, vin, lot, order_id, booking, container, route, ship_exit, ship_entry, formation, created_at FROM cars WHERE code = ?1').bind(code).first();
     if (!car) return json(env, { error: 'not_found' }, 404);
     const { results } = await env.DB.prepare('SELECT id, stage, ts, msg_id, photo_id IS NOT NULL AS photo FROM events WHERE code = ?1 ORDER BY stage, ts, id').bind(code).all();
     return json(env, { car, stages: STAGES.map((s) => s.title), events: results });
@@ -299,7 +300,7 @@ function parseInfo(text) {
   // Для пошуку етапу прибираємо посилання, VIN, назву авто й «54 фото», щоб вони не давали хибних збігів
   const signal = text
     .replace(/https?:\/\/\S+/g, ' ').replace(new RegExp(VIN_RE.source, 'gi'), ' ')
-    .replace(TITLE_RE, ' ').replace(/\d+\s*фото/gi, ' ').replace(/VIN:?/gi, ' ').replace(new RegExp(BOOKING_RE.source, 'gi'), ' ').replace(new RegExp(CONTAINER_RE.source, 'gi'), ' ').replace(new RegExp(ROUTE_RE.source, 'gi'), ' ').replace(/Статус:?[ \t]*[^\n]*/gi, ' ').replace(/вихід\s+судна[^\n]*|(?<![а-яіїєґ])формування\s+контейнера[^\n]*|прибуття\s+судна[^\n]*/gi, ' ');
+    .replace(TITLE_RE, ' ').replace(/\d+\s*фото/gi, ' ').replace(/VIN:?/gi, ' ').replace(new RegExp(BOOKING_RE.source, 'gi'), ' ').replace(new RegExp(CONTAINER_RE.source, 'gi'), ' ').replace(new RegExp(ROUTE_RE.source, 'gi'), ' ').replace(/Статус:?[ \t]*[^\n]*/gi, ' ').replace(/вихід\s+судна[^\n]*|(?<![а-яіїєґ])формування\s+контейнера[^\n]*/gi, ' ').replace(ARRIVAL_LINE_RE, ' ');
   const booking = (text.match(BOOKING_RE) || [])[1]?.replace(/[\s.,;]+$/, '').trim() || null;
   const container = (text.match(CONTAINER_RE) || [])[1]?.replace(/[\s.,;]+$/, '').trim() || null;
   const orderId = (text.match(ORDER_RE) || [])[1] || null;
@@ -413,7 +414,7 @@ async function handleMessage(msg, env, ctx) {
     if (code) await saveInfo(env, code, { booking, container, route, dt });
     if (!(await once(env, `cp:${chatId}:${msg.message_id}`))) return;   // повторна доставка Telegram — не дублюємо
     const car = code ? await env.DB.prepare('SELECT title, vin FROM cars WHERE code = ?1').bind(code).first() : null;
-    const infoLines = [route && `🧭 Маршрут: ${route}`, container && `📦 Контейнер: ${container}`, booking && `🗒️ Букінг: ${booking}`, dt.shipExit && `🚢 Вихід судна: ${fmtDate(dt.shipExit)}`, dt.formation && `🏗️ Формування контейнера: ${fmtDate(dt.formation)}`].filter(Boolean);
+    const infoLines = [route && `🧭 Маршрут: ${route}`, container && `📦 Контейнер: ${container}`, booking && `🗒️ Букінг: ${booking}`, dt.shipExit && `🚢 Вихід судна: ${fmtDate(dt.shipExit)}`, dt.shipEntry && `⚓️ Прибуття судна: ${fmtDate(dt.shipEntry)}`, dt.formation && `🏗️ Формування контейнера: ${fmtDate(dt.formation)}`].filter(Boolean);
     if (outside) {
       const shown = fixLatin(label || '').trim();
       const lines = [`ℹ️ «${shown && shown.toLowerCase() !== outside.label.toLowerCase() ? `${outside.label} / ${shown}` : outside.label}» — поза етапами трекера (у кабінет не додається)`,
@@ -485,15 +486,15 @@ async function handleMessage(msg, env, ctx) {
     }
     return;
   }
-  const info = booking || container || route || dt.shipExit || dt.formation;
+  const info = booking || container || route || dt.shipExit || dt.shipEntry || dt.formation;
   if (!stage && !info && !created && !(vin || lot)) return;
   if (stage && !added && !created && !info) return; // дубль того, що вже збережено
-  await notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized: !stage && !info && (vin || lot), statusLabel: stage && !captionLabel ? statusLabel : null, shipExit: dt.shipExit, formation: dt.formation });
+  await notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized: !stage && !info && (vin || lot), statusLabel: stage && !captionLabel ? statusLabel : null, shipExit: dt.shipExit, shipEntry: dt.shipEntry, formation: dt.formation });
 }
 
 const fmtDate = (ts) => new Date(ts).toLocaleDateString('uk-UA', { timeZone: 'Europe/Kyiv' });
 
-async function notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized, statusLabel, shipExit, formation, note }) {
+async function notify(env, msg, { code, created, stage, ts, booking, container, route, photoId, unrecognized, statusLabel, shipExit, shipEntry, formation, note }) {
   const car = await env.DB.prepare('SELECT title, vin, lot, booking FROM cars WHERE code = ?1').bind(code).first();
   const lines = [created ? '🆕 Створено картку авто' : '✅ Додано в трекер', note, `🚗 ${car.title}`].filter(Boolean);
   if (car.vin) lines.push(`VIN: ${car.vin}`);
@@ -513,6 +514,7 @@ async function notify(env, msg, { code, created, stage, ts, booking, container, 
   if (container) lines.push(`📦 Контейнер: ${container}`);
   if (booking) lines.push(`🗒️ Букінг: ${booking}`);
   if (shipExit) lines.push(`🚢 Вихід судна: ${fmtDate(shipExit)}`);
+  if (shipEntry) lines.push(`⚓️ Прибуття судна: ${fmtDate(shipEntry)}`);
   if (formation) lines.push(`🏗️ Формування контейнера: ${fmtDate(formation)}`);
   if (unrecognized) lines.push('⚠️ Етап у повідомленні не розпізнано — додайте вручну: /stage 1…' + STAGES.length);
   lines.push(`🔗 ${clientLink(env, code)}`);
@@ -524,6 +526,40 @@ async function notify(env, msg, { code, created, stage, ts, booking, container, 
   if (created && !msg.__quiet && !msg.business_connection_id) {
     try { await askWhichGroups(env, msg, code, car.title, car.vin, pushText, photoId, stage); } catch (e) { console.error('askWhichGroups', e); }
   }
+}
+
+/* ───────────── нагадування: судно з авто прибуває в порт ───────────── */
+// Дата «Прибуття судна» (судозахід) береться з повідомлень CargoPlus (cars.ship_entry). Щодня о 10:00 за Києвом бот шле нагадування по авто,
+// які прибувають протягом найближчих 7 днів (для кожної пари авто + дата — один раз; якщо дату перенесли, нагадування прийде ще раз).
+// Отримувачі — ті самі, що й у звичайних сповіщень по авто (групи «усі авто» і групи, куди авто додано) + робоча група.
+export const PORT_REMIND_DAYS = 7;
+const dayNum = (ymd) => { const [y, m, d] = ymd.split('-').map(Number); return Math.round(Date.UTC(y, m - 1, d) / 86400000); };
+const inDays = (n) => n === 1 ? 'завтра' : n === 7 ? 'через тиждень' : `через ${n} ${n < 5 ? 'дні' : 'днів'}`;
+
+export async function portReminders(env, now = new Date()) {
+  const k = KYIV(now);
+  if (k.hh < 10 || k.hh > 18) return;                                              // раз на день, не раніше 10:00 (якщо хвилину пропустили — надішлемо пізніше)
+  const runKey = `port7run:${k.date}`;
+  if (await env.DB.prepare('SELECT 1 AS x FROM kv WHERE k = ?1').bind(runKey).first()) return;
+  const t = now.getTime(), today = dayNum(k.date);
+  const { results: cars } = await env.DB.prepare(`SELECT c.code, c.title, c.vin, c.route, c.ship_entry FROM cars c
+    WHERE c.ship_entry > ?1 AND c.ship_entry < ?2
+      AND NOT EXISTS (SELECT 1 FROM events e WHERE e.code = c.code AND e.stage >= ?3 AND e.ts <= ?4)`)   // авто вже прибуло (етап 6) — нагадувати нема про що
+    .bind(t, t + (PORT_REMIND_DAYS + 2) * 86400000, STAGES.length, t).all();
+  for (const car of cars) {
+    const arrival = KYIV(new Date(car.ship_entry)).date, days = dayNum(arrival) - today;
+    if (days < 1 || days > PORT_REMIND_DAYS) continue;
+    const first = await env.DB.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?1, ?2)').bind(`port7:${car.code}:${arrival}`, String(t)).run();
+    if (!first.meta?.changes) continue;                                            // по цій даті вже нагадували
+    const text = [`⚓️ ${days === 1 ? 'Завтра' : inDays(days)[0].toUpperCase() + inDays(days).slice(1)} судно з авто прибуває в порт`, `🚗 ${car.title}`, car.vin && `VIN: ${car.vin}`,
+      car.route && `🧭 Маршрут: ${car.route}`, `📅 Прибуття судна: ${fmtDate(car.ship_entry)}`, `🔗 ${clientLink(env, car.code)}`].filter(Boolean).join('\n');
+    const { results: groups } = await env.DB.prepare(`SELECT g.chat_id FROM push_groups g WHERE g.status = 'active'
+      AND (g.scope = 'all' OR EXISTS (SELECT 1 FROM push_group_cars gc WHERE gc.chat_id = g.chat_id AND gc.code = ?1))`).bind(car.code).all();
+    const ids = new Set(groups.map((g) => String(g.chat_id)));
+    for (const c of String(env.ALLOWED_CHATS || '').split(',').map((x) => x.trim())) if (c.startsWith('-')) ids.add(c);   // робоча група
+    for (const id of ids) await sendGroupMessage(env, id, text, null);
+  }
+  await env.DB.prepare('INSERT OR IGNORE INTO kv (k, v) VALUES (?1, ?2)').bind(runKey, String(t)).run();
 }
 
 /* ───────────── вибір груп для нового авто ───────────── */
@@ -748,6 +784,7 @@ async function saveInfo(env, code, { booking, container, route, dt }) {
   if (container) await env.DB.prepare('UPDATE cars SET container = ?1 WHERE code = ?2').bind(container, code).run();
   if (route) await env.DB.prepare('UPDATE cars SET route = ?1 WHERE code = ?2').bind(route, code).run();
   if (dt?.shipExit) await env.DB.prepare('UPDATE cars SET ship_exit = ?1 WHERE code = ?2').bind(dt.shipExit, code).run();
+  if (dt?.shipEntry) await env.DB.prepare('UPDATE cars SET ship_entry = ?1 WHERE code = ?2').bind(dt.shipEntry, code).run();
   if (dt?.formation) await env.DB.prepare('UPDATE cars SET formation = ?1 WHERE code = ?2').bind(dt.formation, code).run();
 }
 

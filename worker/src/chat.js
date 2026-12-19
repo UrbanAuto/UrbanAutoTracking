@@ -159,6 +159,7 @@ export async function purgeChatState(env) {
     env.DB.prepare("DELETE FROM kv WHERE k LIKE 'aih:%' AND CAST(json_extract(v, '$.ts') AS INTEGER) < ?1").bind(now - HIST_TTL),
     env.DB.prepare("DELETE FROM kv WHERE (k LIKE 'cp:%' OR k LIKE 'dg:%') AND CAST(v AS INTEGER) < ?1").bind(now - 3 * 86400000),
     env.DB.prepare("DELETE FROM kv WHERE k LIKE 'grp:%' AND CAST(json_extract(v, '$.t') AS INTEGER) < ?1").bind(now - 3 * 86400000),
+    env.DB.prepare("DELETE FROM kv WHERE k LIKE 'port7%' AND CAST(v AS INTEGER) < ?1").bind(now - 30 * 86400000),   // позначки «нагадування про прибуття вже надіслано»
     env.DB.prepare("DELETE FROM kv WHERE k LIKE 'ask:%' AND CAST(json_extract(v, '$.t') AS INTEGER) < ?1").bind(now - 30 * 86400000),   // питання «куди додати авто», на яке так і не відповіли
   ]);
 }
@@ -268,7 +269,7 @@ const DAY_FORTUNE_FALLBACK = [
   '🃏 Карти шепочуть: до обіду хтось поставить ставку в останню секунду і ще й нахвалиться цим. Решта дня пройде без вогню, якщо не підкинете дров 😉 Це жарт, ставки робіть головою.',
   '☕ Кавова гуща пророкує: сьогодні митниця «порадує» нас несподіванкою, а ми порадуємо її спокійним обличчям. Це жарт, але папірці перевір двічі 😎',
 ];
-const KYIV = (d = new Date()) => {
+export const KYIV = (d = new Date()) => {
   const p = Object.fromEntries(new Intl.DateTimeFormat('en-GB', { timeZone: 'Europe/Kyiv', year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', weekday: 'short', hourCycle: 'h23' }).formatToParts(d).map((x) => [x.type, x.value]));
   return { date: `${p.year}-${p.month}-${p.day}`, hh: +p.hour, mm: +p.minute, wd: p.weekday };
 };
